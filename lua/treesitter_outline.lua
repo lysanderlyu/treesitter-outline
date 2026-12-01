@@ -195,8 +195,16 @@ local QUERIES = {
   -- `define ... endef` blocks are scanned from the buffer lines instead (see
   -- scan_make_defines): the make grammar cannot parse names containing
   -- $(...) and then misparses the entire block body as rules.
+  -- Targets are not always plain words: `$(TARGET): $(OUTDIR)` parses its
+  -- target as a variable_reference, and `$(OUTDIR)/%.o` as a concatenation.
+  -- Capture every target node shape so those rules get an outline entry too.
   make= [[
-    (rule (targets (word) @label))
+    (rule (targets [
+      (word)
+      (variable_reference)
+      (concatenation)
+      (function_call)
+    ] @label))
   ]],
 
   bitbake= [[
