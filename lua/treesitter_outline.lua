@@ -166,9 +166,13 @@ local QUERIES = {
     (ui_object_definition type_name: (identifier) @class)
   ]],
 
+  -- Git-style diffs put both sides in the `diff --git` command. Plain
+  -- unified diffs instead have adjacent `---`/`+++` pairs, so both sides are
+  -- captured and the new one is preferred (except for deletions, where
+  -- `+++` is /dev/null and the old side holds the real path).
   diff= [[
     (block (command (filename) @label))
-    (source (new_file (filename) @label))
+    (source (old_file (filename) @diff_old) . (new_file (filename) @diff_new))
   ]],
 
   kconfig= [[
@@ -418,6 +422,23 @@ local function bp_module_name(module, bufnr)
 end
 
 ---------------------------------------------------------------------
+-- Diff paths
+---------------------------------------------------------------------
+-- A `diff --git` command carries both sides in one filename node, e.g.
+-- "a/path b/path" (or "a/old b/new" for renames, quoted when the path has
+-- spaces). Show the new-side repo-relative path only.
+local function diff_file_path(s)
+  local path = s:match('^"a/.-" "b/(.-)"$') or s:match("^a/.- b/(.+)$")
+  if path then
+    return path
+  end
+  -- Single-side nodes (new_file/old_file) and --no-prefix diffs. Deletions
+  -- fall back to the old side, which keeps its a/ prefix.
+  return s:match('^"b/(.-)"$') or s:match("^b/(.+)$")
+    or s:match('^"a/(.-)"$') or s:match("^a/(.+)$") or s
+end
+
+---------------------------------------------------------------------
 -- Main function
 ---------------------------------------------------------------------
 function M.show_functions_telescope()
@@ -476,6 +497,7 @@ function M.show_functions_telescope()
     local json_key, json_value
     local bp_type, bp_var
     local mk_var
+    local diff_old, diff_new
     local fallback_node, fallback_capture
 
     --  Collect
@@ -499,6 +521,10 @@ function M.show_functions_telescope()
         bp_var = node
       elseif capture == "mk_var" then
         mk_var = node
+      elseif capture == "diff_old" then
+        diff_old = node
+      elseif capture == "diff_new" then
+        diff_new = node
       else
         -- store normal symbols for fallback
         fallback_node = node
@@ -600,6 +626,23 @@ function M.show_functions_telescope()
         })
       end
 
+    -- Plain unified diff: prefer the new-side path, except for deletions
+    -- where `+++` is /dev/null and the old side names the real file.
+    elseif diff_new then
+      local node = diff_new
+      local text = vim.treesitter.get_node_text(node, bufnr)
+      if text == "/dev/null" and diff_old then
+        node = diff_old
+        text = vim.treesitter.get_node_text(node, bufnr)
+      end
+
+      table.insert(items, {
+        text = string.format("%s  %s", ICONS.label, diff_file_path(text)),
+        kind = "label",
+        filename = vim.api.nvim_buf_get_name(bufnr),
+        lnum = select(1, node:range()) + 1,
+      })
+
     -- normal symbol
     elseif fallback_node and fallback_capture then
       local row = select(1, fallback_node:range())
@@ -607,6 +650,9 @@ function M.show_functions_telescope()
       -- body words; drop those, scan_make_defines covers the block itself.
       if not (make_body and make_body[row + 1]) then
         local text = vim.treesitter.get_node_text(fallback_node, bufnr)
+        if lang == "diff" and fallback_capture == "label" then
+          text = diff_file_path(text)
+        end
         local icon = ICONS[fallback_capture] or ICONS.default
 
         table.insert(items, {
