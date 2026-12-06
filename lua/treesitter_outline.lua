@@ -188,8 +188,13 @@ local QUERIES = {
     (rule (match) @label)
   ]],
 
+  -- A Blueprint module's `name` is a property inside its body, so the picker
+  -- shows the module type followed by the name (cc_library_shared: foo).
+  -- The name is resolved in Lua rather than in the query because a few
+  -- modules (soong_namespace) have no name and should still be listed.
   bp= [[
-    (module type: (_) @function)
+    (module type: (_) @bp_type)
+    (assignment left: (identifier) @bp_var)
   ]],
 
   -- `define ... endef` blocks are scanned from the buffer lines instead (see
@@ -198,6 +203,9 @@ local QUERIES = {
   -- Targets are not always plain words: `$(TARGET): $(OUTDIR)` parses its
   -- target as a variable_reference, and `$(OUTDIR)/%.o` as a concatenation.
   -- Capture every target node shape so those rules get an outline entry too.
+  -- Top-level variable assignments are matched from the makefile root, so
+  -- reassignments inside conditionals (wifi_hal_cflags += ... in an ifdef)
+  -- do not each produce an entry.
   make= [[
     (rule (targets [
       (word)
@@ -205,6 +213,7 @@ local QUERIES = {
       (concatenation)
       (function_call)
     ] @label))
+    (makefile (variable_assignment name: (word) @mk_var))
   ]],
 
   bitbake= [[
@@ -234,8 +243,14 @@ local QUERIES = {
 -- shows the full text.
 local JSON_VALUE_MAX = 100
 
+-- Blueprint names normally use interpreted strings, but raw strings
+-- (backticks) are also valid; strip whichever quote the value carries.
 local function strip_quotes(s)
-  return (s:gsub('^"', ""):gsub('"$', ""))
+  local quote = s:sub(1, 1)
+  if #s >= 2 and (quote == '"' or quote == "`") and s:sub(-1) == quote then
+    return s:sub(2, -2)
+  end
+  return s
 end
 
 -- vim.treesitter.get_node_text is a C call per node and dominates runtime on
@@ -309,6 +324,100 @@ local function scan_make_defines(bufnr)
 end
 
 ---------------------------------------------------------------------
+-- Android.mk modules
+---------------------------------------------------------------------
+-- A module is a `LOCAL_MODULE := <name>` (or `LOCAL_PACKAGE_NAME := <name>`
+-- for apps) assignment terminated by the `include $(BUILD_*)` that selects
+-- its build kind. Pair the two so the outline shows the build include
+-- followed by the module name, e.g.
+-- `include $(BUILD_STATIC_LIBRARY): libwifi-hal-common`.
+-- Prebuilt modules name their list entries instead; each entry becomes its
+-- own row. Several assignments of one list inside conditional branches are
+-- all collected until the terminating BUILD include.
+local PREBUILT_MODULE_VARS = {
+  LOCAL_PREBUILT_LIBS = true,
+  LOCAL_PREBUILT_EXECUTABLES = true,
+  LOCAL_PREBUILT_JAVA_LIBRARIES = true,
+}
+
+local function scan_make_android_modules(bufnr)
+  local items = {}
+  local filename = vim.api.nvim_buf_get_name(bufnr)
+  local module_name, module_lnum
+  local prebuilt = {}
+
+  local function add(lnum, build, name)
+    table.insert(items, {
+      text = string.format("%s  include $(%s): %s", ICONS.module, build, name),
+      kind = "module",
+      filename = filename,
+      lnum = lnum,
+    })
+  end
+
+  for lnum, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) do
+    -- CLEAR_VARS starts a fresh module block; drop any pending assignments.
+    if line:match("^%s*include%s+%$%(CLEAR_VARS%)") then
+      module_name, module_lnum = nil, nil
+      prebuilt = {}
+    else
+      local name = line:match("^%s*LOCAL_MODULE%s*[:+?]?=%s*(.-)%s*$")
+        or line:match("^%s*LOCAL_PACKAGE_NAME%s*[:+?]?=%s*(.-)%s*$")
+      if name and name ~= "" then
+        module_name = name
+        module_lnum = lnum
+      end
+
+      local var, value = line:match("^%s*(LOCAL_PREBUILT_[%w_]+)%s*[:+?]?=%s*(.-)%s*$")
+      if var and PREBUILT_MODULE_VARS[var] then
+        local names = {}
+        for word in value:gmatch("%S+") do
+          names[#names + 1] = word
+        end
+        if #names > 0 then
+          prebuilt[#prebuilt + 1] = { lnum = lnum, names = names }
+        end
+      end
+    end
+
+    local build = line:match("^%s*%-?include%s+%$%((BUILD_[%w_]+)%)")
+    if build then
+      if module_name then
+        add(module_lnum, build, module_name)
+      end
+      for _, entry in ipairs(prebuilt) do
+        for _, name in ipairs(entry.names) do
+          add(entry.lnum, build, name)
+        end
+      end
+      module_name, module_lnum = nil, nil
+      prebuilt = {}
+    end
+  end
+
+  return items
+end
+
+---------------------------------------------------------------------
+-- Blueprint module names
+---------------------------------------------------------------------
+-- Resolve the `name` property of a module body. Some module kinds (notably
+-- soong_namespace) have no name property at all.
+local function bp_module_name(module, bufnr)
+  for child in module:iter_children() do
+    if child:type() == "property" then
+      local field = child:field("field")[1]
+      if field and vim.treesitter.get_node_text(field, bufnr) == "name" then
+        local value = child:field("value")[1]
+        if value then
+          return strip_quotes(vim.treesitter.get_node_text(value, bufnr))
+        end
+      end
+    end
+  end
+end
+
+---------------------------------------------------------------------
 -- Main function
 ---------------------------------------------------------------------
 function M.show_functions_telescope()
@@ -359,11 +468,14 @@ function M.show_functions_telescope()
   local make_items, make_body
   if lang == "make" then
     make_items, make_body = scan_make_defines(bufnr)
+    vim.list_extend(make_items, scan_make_android_modules(bufnr))
   end
 
   for _, match in query:iter_matches(root, bufnr) do
     local trait, target, method
     local json_key, json_value
+    local bp_type, bp_var
+    local mk_var
     local fallback_node, fallback_capture
 
     --  Collect
@@ -381,6 +493,12 @@ function M.show_functions_telescope()
         json_key = node
       elseif capture == "json_value" then
         json_value = node
+      elseif capture == "bp_type" then
+        bp_type = node
+      elseif capture == "bp_var" then
+        bp_var = node
+      elseif capture == "mk_var" then
+        mk_var = node
       else
         -- store normal symbols for fallback
         fallback_node = node
@@ -433,6 +551,52 @@ function M.show_functions_telescope()
           kind = "field",
           filename = vim.api.nvim_buf_get_name(bufnr),
           lnum = row + 1,
+        })
+      end
+
+    -- Blueprint module: type plus the module's name when it has one,
+    -- anchored at the type so the jump lands on the module definition.
+    elseif bp_type then
+      local row = select(1, bp_type:range())
+      local module_type = vim.treesitter.get_node_text(bp_type, bufnr)
+      local module = bp_type:parent()
+      local module_name = module and bp_module_name(module, bufnr) or nil
+
+      local text
+      if module_name and module_name ~= "" then
+        text = string.format("%s  %s: %s", ICONS.module, module_type, module_name)
+      else
+        text = string.format("%s  %s", ICONS.module, module_type)
+      end
+
+      table.insert(items, {
+        text = text,
+        kind = "module",
+        filename = vim.api.nvim_buf_get_name(bufnr),
+        lnum = row + 1,
+      })
+
+    -- Blueprint top-level variable assignment (e.g. subdirs, cflags list).
+    elseif bp_var then
+      local row = select(1, bp_var:range())
+
+      table.insert(items, {
+        text = string.format("%s  %s", ICONS.variable, vim.treesitter.get_node_text(bp_var, bufnr)),
+        kind = "variable",
+        filename = vim.api.nvim_buf_get_name(bufnr),
+        lnum = row + 1,
+      })
+
+    -- Makefile top-level variable assignment. Module-scoped LOCAL_* variables
+    -- belong to the module rows, so they are left out.
+    elseif mk_var then
+      local name = vim.treesitter.get_node_text(mk_var, bufnr)
+      if not name:match("^LOCAL_") then
+        table.insert(items, {
+          text = string.format("%s  %s", ICONS.variable, name),
+          kind = "variable",
+          filename = vim.api.nvim_buf_get_name(bufnr),
+          lnum = select(1, mk_var:range()) + 1,
         })
       end
 
