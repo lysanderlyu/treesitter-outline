@@ -403,6 +403,177 @@ local function scan_make_android_modules(bufnr)
 end
 
 ---------------------------------------------------------------------
+-- HIDL (.hal) interface definitions
+---------------------------------------------------------------------
+-- No Treesitter grammar is installed for HIDL, and its `interface` and
+-- `generates (...)` syntax defeats both the C and Java grammars, so read the
+-- declarations straight from the buffer. Interfaces become class entries and
+-- their methods function entries; struct/safe_union/enum/typedef declarations
+-- get their own rows.
+local function strip_hal_comments(lines)
+  local code = {}
+  local in_block = false
+
+  for i, line in ipairs(lines) do
+    local out = {}
+    local pos = 1
+    while pos <= #line do
+      if in_block then
+        local close = line:find("*/", pos, true)
+        if not close then
+          pos = #line + 1
+        else
+          in_block = false
+          pos = close + 2
+        end
+      else
+        local block = line:find("/*", pos, true)
+        local comment = line:find("//", pos, true)
+        if comment and (not block or comment < block) then
+          out[#out + 1] = line:sub(pos, comment - 1)
+          pos = #line + 1
+        elseif block then
+          out[#out + 1] = line:sub(pos, block - 1)
+          in_block = true
+          pos = block + 2
+        else
+          out[#out + 1] = line:sub(pos)
+          pos = #line + 1
+        end
+      end
+    end
+    code[i] = table.concat(out)
+  end
+
+  return code
+end
+
+-- Annotations (`@entry`, `@callflow(next="foo")`) sit on their own lines
+-- before the method they decorate. Drop them so the `(` inside a callflow
+-- argument is not mistaken for the method's parameter list.
+local function strip_hal_annotations(s)
+  while true do
+    local after = select(2, s:find("^%s*@[%w_%.]+%s*%b()"))
+      or select(2, s:find("^%s*@[%w_%.]+"))
+    if not after then
+      return s
+    end
+    s = s:sub(after + 1)
+  end
+end
+
+-- A declaration line can appear at the top level or nested inside an
+-- interface, so recognize it regardless of the current brace depth. The last
+-- return value marks interfaces, whose body depth the caller must track.
+local function hal_declaration(s)
+  -- `interface server;` is a field typed as the inner `interface` keyword,
+  -- not an interface declaration; require the declaration shapes instead
+  -- (brace on this line, `extends`, or nothing after the name).
+  local name = s:match("^interface%s+([%w_]+)%s*$")
+    or s:match("^interface%s+([%w_]+)%s*{")
+    or s:match("^interface%s+([%w_]+)%s+extends")
+  if name then
+    return "class", ICONS.class, name, true
+  end
+
+  local kw, decl = s:match("^(struct)%s+([%w_]+)")
+  if not kw then
+    kw, decl = s:match("^(union)%s+([%w_]+)")
+  end
+  if not kw then
+    kw, decl = s:match("^(safe_union)%s+([%w_]+)")
+  end
+  if kw then
+    return "struct", ICONS.struct, decl, false
+  end
+
+  name = s:match("^enum%s+([%w_]+)")
+  if name then
+    return "enum", ICONS.enum, name, false
+  end
+
+  local typedef = s:match("^typedef%s+(.-);")
+  local alias = typedef and typedef:match("([%w_]+)%s*$")
+  if alias then
+    return "label", ICONS.label, alias, false
+  end
+end
+
+local function scan_hal(bufnr)
+  local lines = strip_hal_comments(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+  local filename = vim.api.nvim_buf_get_name(bufnr)
+  local items = {}
+
+  local depth = 0
+  local interfaces = {} -- body depths of the interfaces we are inside
+  local stmt, stmt_lnum
+
+  local function add(kind, icon, name, lnum)
+    items[#items + 1] = {
+      text = string.format("%s  %s", icon, name),
+      kind = kind,
+      filename = filename,
+      lnum = lnum,
+    }
+  end
+
+  local function flush_method()
+    if not stmt then
+      return
+    end
+
+    local lnum = stmt_lnum
+    local text = strip_hal_annotations(table.concat(stmt, " "))
+    stmt, stmt_lnum = nil, nil
+
+    local paren = text:find("(", 1, true)
+    if not paren then
+      return
+    end
+    -- `oneway onVsync(...)`, `getEventReceiver(...) generates (...)` and
+    -- `void bar(...)` all place the method name right before its arguments.
+    local name = text:sub(1, paren - 1):match("([%w_]+)%s*$")
+    if name then
+      add("method", ICONS.method, name, lnum)
+    end
+  end
+
+  for lnum, line in ipairs(lines) do
+    local s = vim.trim(line)
+    local body_depth = interfaces[#interfaces]
+    local in_body = body_depth ~= nil and depth == body_depth
+
+    if in_body and s:match("^}") then
+      -- Closing `};` of the interface: drop any incomplete statement.
+      stmt, stmt_lnum = nil, nil
+      table.remove(interfaces)
+    elseif s ~= "" then
+      local kind, icon, name, is_interface = hal_declaration(s)
+      if kind then
+        -- Types may be declared inside an interface; they end any pending
+        -- method statement and do not count as methods.
+        stmt, stmt_lnum = nil, nil
+        add(kind, icon, name, lnum)
+        if is_interface then
+          interfaces[#interfaces + 1] = depth + 1
+        end
+      elseif in_body then
+        stmt = stmt or {}
+        stmt_lnum = stmt_lnum or lnum
+        stmt[#stmt + 1] = s
+        if s:find(";", 1, true) then
+          flush_method()
+        end
+      end
+    end
+
+    depth = depth + select(2, s:gsub("{", "")) - select(2, s:gsub("}", ""))
+  end
+
+  return items
+end
+
+---------------------------------------------------------------------
 -- Blueprint module names
 ---------------------------------------------------------------------
 -- Resolve the `name` property of a module body. Some module kinds (notably
@@ -441,20 +612,13 @@ end
 ---------------------------------------------------------------------
 -- Main function
 ---------------------------------------------------------------------
-function M.show_functions_telescope()
-  local bufnr = vim.api.nvim_get_current_buf()
-  local ft = vim.bo[bufnr].filetype
-  local lang = LANG_MAP[ft] or ft
-
-  if not lang then
-    vim.notify("Unsupported filetype: " .. ft, vim.log.levels.WARN)
-    return
-  end
-
+-- Treesitter-backed outline for one language. Returns nil after notifying
+-- when the language has no query or no parser.
+local function collect_treesitter_items(bufnr, lang)
   local query_str = QUERIES[lang]
   if not query_str then
     vim.notify("No Treesitter query for: " .. lang, vim.log.levels.WARN)
-    return
+    return nil
   end
 
   -- For buffers without a real file (e.g. fugitive gdiff, quickfix), Treesitter
@@ -466,12 +630,12 @@ function M.show_functions_telescope()
     local ok, result = pcall(vim.treesitter.start, bufnr, lang)
     if not ok then
       vim.notify("No Treesitter parser for: " .. lang .. " (install nvim-treesitter)", vim.log.levels.WARN)
-      return
+      return nil
     end
     parser = vim.treesitter.get_parser(bufnr, lang)
     if not parser then
       vim.notify("No Treesitter parser for: " .. lang, vim.log.levels.WARN)
-      return
+      return nil
     end
   end
 
@@ -480,7 +644,6 @@ function M.show_functions_telescope()
   local query = vim.treesitter.query.parse(lang, query_str)
 
   local items = {}
-  local previewers = require("telescope.previewers")
 
   -- Only JSON pulls text per node (json and jsonl both land here); every
   -- other language keeps using get_node_text.
@@ -674,6 +837,37 @@ function M.show_functions_telescope()
       return a.lnum < b.lnum
     end)
   end
+
+  return items
+end
+
+function M.show_functions_telescope()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local ft = vim.bo[bufnr].filetype
+  local filename = vim.api.nvim_buf_get_name(bufnr)
+
+  -- HIDL (.hal) has no Treesitter grammar here, so its entries are scanned
+  -- from the buffer. Check the extension as well, so a buffer whose filetype
+  -- was set by hand (e.g. `set ft=java`) still gets an outline.
+  local is_hal = ft == "hal" or filename:lower():match("%.hal$") ~= nil
+  local lang = is_hal and "hal" or (LANG_MAP[ft] or ft)
+
+  if not lang then
+    vim.notify("Unsupported filetype: " .. ft, vim.log.levels.WARN)
+    return
+  end
+
+  local items
+  if is_hal then
+    items = scan_hal(bufnr)
+  else
+    items = collect_treesitter_items(bufnr, lang)
+    if not items then
+      return
+    end
+  end
+
+  local previewers = require("telescope.previewers")
 
   if vim.tbl_isempty(items) then
     vim.notify("No symbols found", vim.log.levels.INFO)
